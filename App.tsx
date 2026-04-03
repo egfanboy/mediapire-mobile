@@ -1,9 +1,9 @@
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useState } from 'react';
 import { SafeAreaView, StyleSheet, View } from 'react-native';
+import { Directory } from 'expo-file-system';
 import {
   ActivityIndicator,
-  Button,
   Card,
   Chip,
   MD3LightTheme,
@@ -14,11 +14,16 @@ import {
 
 import { buildBaseUrl, probeMediapireInstance } from './src/api/mediapire';
 import { ConnectionSetupForm, type ConnectionForm } from './src/components/ConnectionSetupForm';
+import { MediaDirectorySetup } from './src/components/MediaDirectorySetup';
+import { SetupLandingScreen } from './src/components/SetupLandingScreen';
 import {
   deleteStoredConnection,
+  markSetupCompleted,
+  readAppCache,
   type StoredConnection,
-  readStoredConnection,
+  type StoredMediaDirectory,
   writeStoredConnection,
+  writeStoredMediaDirectory,
 } from './src/storage/connectionCache';
 
 const theme = {
@@ -34,7 +39,13 @@ const theme = {
   },
 };
 
-type AppPhase = 'booting' | 'setup' | 'connecting' | 'connected';
+type AppPhase = 'booting' | 'setupConnection' | 'connecting' | 'setupMediaDirectory' | 'ready';
+
+type ConnectOptions = {
+  nextPhaseOnSuccess: Exclude<AppPhase, 'booting' | 'connecting'>;
+  persistOnSuccess: boolean;
+  source: 'cache' | 'manual';
+};
 
 const defaultForm: ConnectionForm = {
   protocol: 'http',
@@ -48,6 +59,8 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState('Checking for a saved Mediapire instance...');
   const [activeConnection, setActiveConnection] = useState<StoredConnection | null>(null);
+  const [mediaDirectory, setMediaDirectory] = useState<StoredMediaDirectory | null>(null);
+  const [setupCompletedAt, setSetupCompletedAt] = useState<string | null>(null);
 
   useEffect(() => {
     void initializeApp();
@@ -59,10 +72,14 @@ export default function App() {
     setStatusMessage('Checking for a saved Mediapire instance...');
 
     try {
-      const storedConnection = await readStoredConnection();
+      const appCache = await readAppCache();
+      const storedConnection = appCache.connection;
+
+      setMediaDirectory(appCache.mediaDirectory);
+      setSetupCompletedAt(appCache.setupCompletedAt);
 
       if (!storedConnection) {
-        setPhase('setup');
+        setPhase('setupConnection');
         setStatusMessage('No saved instance yet.');
         return;
       }
@@ -74,12 +91,14 @@ export default function App() {
       });
 
       await connectToInstance(storedConnection, {
+        nextPhaseOnSuccess:
+          appCache.mediaDirectory && appCache.setupCompletedAt ? 'ready' : 'setupMediaDirectory',
         source: 'cache',
         persistOnSuccess: false,
       });
     } catch (error) {
       setErrorMessage(getErrorMessage(error, 'We could not read the saved app state.'));
-      setPhase('setup');
+      setPhase('setupConnection');
     }
   }
 
@@ -88,21 +107,19 @@ export default function App() {
 
     if (validationError) {
       setErrorMessage(validationError);
-      setPhase('setup');
+      setPhase('setupConnection');
       return;
     }
 
     const connection = toStoredConnection(form);
     await connectToInstance(connection, {
+      nextPhaseOnSuccess: 'setupMediaDirectory',
       source: 'manual',
       persistOnSuccess: true,
     });
   }
 
-  async function connectToInstance(
-    connection: StoredConnection,
-    options: { source: 'cache' | 'manual'; persistOnSuccess: boolean }
-  ) {
+  async function connectToInstance(connection: StoredConnection, options: ConnectOptions) {
     setPhase('connecting');
     setErrorMessage(null);
     setStatusMessage(
@@ -114,7 +131,7 @@ export default function App() {
     const result = await probeMediapireInstance(connection);
 
     if (!result.ok) {
-      setPhase('setup');
+      setPhase('setupConnection');
       setErrorMessage(
         options.source === 'cache'
           ? `Saved instance could not be reached. ${result.message}`
@@ -129,19 +146,62 @@ export default function App() {
     }
 
     setActiveConnection(connection);
-    setPhase('connected');
     setStatusMessage(
       result.status ? `Connected successfully with HTTP ${result.status}.` : result.message
     );
+    setPhase(options.nextPhaseOnSuccess);
   }
 
   async function clearSavedInstance() {
     await deleteStoredConnection();
     setActiveConnection(null);
+    setMediaDirectory(null);
+    setSetupCompletedAt(null);
     setErrorMessage(null);
     setStatusMessage('Saved instance removed.');
     setForm(defaultForm);
-    setPhase('setup');
+    setPhase('setupConnection');
+  }
+
+  async function chooseMediaDirectory() {
+    setErrorMessage(null);
+
+    try {
+      const initialUri = mediaDirectory?.uri;
+      const pickedDirectory = initialUri
+        ? await Directory.pickDirectoryAsync(initialUri)
+        : await Directory.pickDirectoryAsync();
+
+      if (!pickedDirectory?.uri) {
+        return;
+      }
+
+      const nextDirectory: StoredMediaDirectory = {
+        name: getDirectoryName(pickedDirectory.uri),
+        selectedAt: new Date().toISOString(),
+        uri: pickedDirectory.uri,
+      };
+
+      await writeStoredMediaDirectory(nextDirectory);
+      setMediaDirectory(nextDirectory);
+    } catch (error) {
+      setErrorMessage(getErrorMessage(error, 'We could not open the directory picker.'));
+    }
+  }
+
+  async function finishSetup() {
+    if (!mediaDirectory) {
+      setErrorMessage('Choose a media folder before continuing.');
+      setPhase('setupMediaDirectory');
+      return;
+    }
+
+    const completedAt = new Date().toISOString();
+
+    await markSetupCompleted(completedAt);
+    setSetupCompletedAt(completedAt);
+    setErrorMessage(null);
+    setPhase('ready');
   }
 
   return (
@@ -166,7 +226,7 @@ export default function App() {
                 </View>
               ) : null}
 
-              {phase === 'setup' ? (
+              {phase === 'setupConnection' ? (
                 <ConnectionSetupForm
                   errorMessage={errorMessage}
                   form={form}
@@ -176,39 +236,18 @@ export default function App() {
                 />
               ) : null}
 
-              {phase === 'connected' && activeConnection ? (
-                <View style={styles.connectedBlock}>
-                  <Text variant="headlineMedium" style={styles.title}>
-                    Connected
-                  </Text>
+              {phase === 'setupMediaDirectory' && activeConnection ? (
+                <MediaDirectorySetup
+                  activeConnection={activeConnection}
+                  errorMessage={errorMessage}
+                  mediaDirectory={mediaDirectory}
+                  onChooseDirectory={() => void chooseMediaDirectory()}
+                  onFinishSetup={() => void finishSetup()}
+                />
+              ) : null}
 
-                  <Text variant="bodyLarge" style={styles.body}>
-                    The app can reach your Mediapire instance and will reuse this cached
-                    connection the next time it opens.
-                  </Text>
-
-                  <Surface style={styles.summary} elevation={0}>
-                    <Text variant="labelLarge" style={styles.summaryLabel}>
-                      Active instance
-                    </Text>
-                    <Text variant="titleMedium" style={styles.summaryValue}>
-                      {activeConnection.baseUrl}
-                    </Text>
-                  </Surface>
-
-                  <Text variant="bodyMedium" style={styles.connectedHint}>
-                    {statusMessage}
-                  </Text>
-
-                  <View style={styles.actions}>
-                    <Button mode="contained-tonal" onPress={() => void connectToInstance(activeConnection, { source: 'manual', persistOnSuccess: false })}>
-                      Reconnect
-                    </Button>
-                    <Button mode="text" onPress={() => void clearSavedInstance()}>
-                      Change Instance
-                    </Button>
-                  </View>
-                </View>
+              {phase === 'ready' ? (
+                <SetupLandingScreen />
               ) : null}
             </Card.Content>
           </Card>
@@ -255,6 +294,12 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
+function getDirectoryName(uri: string): string {
+  const trimmedUri = uri.replace(/\/+$/, '');
+  const segments = trimmedUri.split('/');
+  return segments[segments.length - 1] || 'Selected folder';
+}
+
 const styles = StyleSheet.create({
   container: {
     flex: 1,
@@ -290,29 +335,5 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 16,
     paddingVertical: 36,
-  },
-  connectedBlock: {
-    gap: 18,
-  },
-  connectedHint: {
-    color: '#6b4f3a',
-  },
-  summary: {
-    borderRadius: 20,
-    backgroundColor: '#f4e7d7',
-    padding: 16,
-    gap: 6,
-  },
-  summaryLabel: {
-    color: '#8a3d12',
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  summaryValue: {
-    color: '#2c1810',
-  },
-  actions: {
-    gap: 10,
-    marginTop: 4,
   },
 });
