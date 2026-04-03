@@ -61,8 +61,20 @@ export async function getMedia(
     queryParams.set('nodeId', nodeId);
   }
 
-  const query = queryParams.size ? `?${queryParams.toString()}` : '';
-  const response = await fetch(`${buildBaseUrl(connection)}/api/v1/media${query}`);
+  const serializedQuery = queryParams.toString();
+  const query = serializedQuery ? `?${serializedQuery}` : '';
+  const requestUrl = `${buildBaseUrl(connection)}/api/v1/media${query}`;
+
+  console.debug('[media] getMedia request', {
+    limit,
+    mediaType,
+    nodeId,
+    page,
+    requestUrl,
+    sortBy,
+  });
+
+  const response = await fetch(requestUrl);
 
   if (!response.ok) {
     throw new Error(`Media request failed with HTTP ${response.status}.`);
