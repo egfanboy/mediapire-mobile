@@ -6,6 +6,10 @@ export type ConnectionProbeResult = {
   status?: number;
 };
 
+export type MediapireSettings = {
+  fileTypes: string[];
+};
+
 export function buildBaseUrl({
   protocol,
   host,
@@ -51,4 +55,16 @@ export async function probeMediapireInstance(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+export async function getSettings(
+  connection: Pick<StoredConnection, "protocol" | "host" | "port">,
+): Promise<MediapireSettings> {
+  const response = await fetch(`${buildBaseUrl(connection)}/api/v1/settings`);
+
+  if (!response.ok) {
+    throw new Error(`Settings request failed with HTTP ${response.status}.`);
+  }
+
+  return (await response.json()) as MediapireSettings;
 }
