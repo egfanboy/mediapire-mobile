@@ -19,6 +19,7 @@ export type StoredMediaDirectory = {
 export type AppCache = {
   connection: StoredConnection | null;
   mediaDirectory: StoredMediaDirectory | null;
+  selectedMediaType: string | null;
   setupCompletedAt: string | null;
 };
 
@@ -27,6 +28,7 @@ const CONNECTION_CACHE_KEY = 'mediapire/app-state';
 const emptyAppCache: AppCache = {
   connection: null,
   mediaDirectory: null,
+  selectedMediaType: null,
   setupCompletedAt: null,
 };
 
@@ -70,6 +72,18 @@ export async function writeStoredMediaDirectory(
   });
 }
 
+export async function readStoredSelectedMediaType(): Promise<string | null> {
+  return (await readAppCache()).selectedMediaType;
+}
+
+export async function writeStoredSelectedMediaType(selectedMediaType: string | null): Promise<void> {
+  const currentCache = await readAppCache();
+  await writeAppCache({
+    ...currentCache,
+    selectedMediaType,
+  });
+}
+
 export async function markSetupCompleted(completedAt = new Date().toISOString()): Promise<void> {
   const currentCache = await readAppCache();
   await writeAppCache({
@@ -99,6 +113,8 @@ function normalizeAppCache(raw: unknown): AppCache {
   return {
     connection: isStoredConnection(appCache.connection) ? appCache.connection : null,
     mediaDirectory: isStoredMediaDirectory(appCache.mediaDirectory) ? appCache.mediaDirectory : null,
+    selectedMediaType:
+      typeof appCache.selectedMediaType === 'string' ? appCache.selectedMediaType : null,
     setupCompletedAt:
       typeof appCache.setupCompletedAt === 'string' ? appCache.setupCompletedAt : null,
   };

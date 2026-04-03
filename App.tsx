@@ -1,7 +1,7 @@
-import { StatusBar } from 'expo-status-bar';
-import { useEffect, useState } from 'react';
-import { SafeAreaView, StyleSheet, View } from 'react-native';
-import { Directory } from 'expo-file-system';
+import { StatusBar } from "expo-status-bar";
+import { useEffect, useState } from "react";
+import { SafeAreaView, StyleSheet, View } from "react-native";
+import { Directory } from "expo-file-system";
 import {
   ActivityIndicator,
   Card,
@@ -10,56 +10,93 @@ import {
   PaperProvider,
   Surface,
   Text,
-} from 'react-native-paper';
+} from "react-native-paper";
 
-import { buildBaseUrl, probeMediapireInstance } from './src/api/mediapire';
-import { ConnectionSetupForm, type ConnectionForm } from './src/components/ConnectionSetupForm';
-import { MediaDirectorySetup } from './src/components/MediaDirectorySetup';
-import { SetupLandingScreen } from './src/components/SetupLandingScreen';
+import {
+  DEFAULT_SORTING_BY_TYPE,
+  getMedia,
+  type MediaItemWithNodeId,
+} from "./src/api/media";
+import {
+  buildBaseUrl,
+  getSettings,
+  probeMediapireInstance,
+} from "./src/api/mediapire";
+import {
+  ConnectionSetupForm,
+  type ConnectionForm,
+} from "./src/components/ConnectionSetupForm";
+import { MediaLibraryScreen } from "./src/components/MediaLibraryScreen";
+import { MediaDirectorySetup } from "./src/components/MediaDirectorySetup";
+import { MediaTypeSelectionScreen } from "./src/components/MediaTypeSelectionScreen";
 import {
   deleteStoredConnection,
   markSetupCompleted,
   readAppCache,
   type StoredConnection,
   type StoredMediaDirectory,
+  writeStoredSelectedMediaType,
   writeStoredConnection,
   writeStoredMediaDirectory,
-} from './src/storage/connectionCache';
+} from "./src/storage/connectionCache";
 
 const theme = {
   ...MD3LightTheme,
   colors: {
     ...MD3LightTheme.colors,
-    primary: '#8a3d12',
-    secondary: '#b45309',
-    surface: '#fffaf3',
-    surfaceVariant: '#f4e7d7',
-    background: '#f3ede3',
-    error: '#b42318',
+    primary: "#8a3d12",
+    secondary: "#b45309",
+    surface: "#fffaf3",
+    surfaceVariant: "#f4e7d7",
+    background: "#f3ede3",
+    error: "#b42318",
   },
 };
 
-type AppPhase = 'booting' | 'setupConnection' | 'connecting' | 'setupMediaDirectory' | 'ready';
+type AppPhase =
+  | "booting"
+  | "setupConnection"
+  | "connecting"
+  | "setupMediaDirectory"
+  | "resolvingLibrary"
+  | "selectingMediaType"
+  | "loadingMedia"
+  | "mediaLibrary";
 
+const SETUP_PHASES = ["setupConnection", "setupMediaDirectory", "connecting"];
 type ConnectOptions = {
-  nextPhaseOnSuccess: Exclude<AppPhase, 'booting' | 'connecting'>;
+  onSuccess: (connection: StoredConnection) => Promise<void>;
   persistOnSuccess: boolean;
-  source: 'cache' | 'manual';
+  source: "cache" | "manual";
 };
 
 const defaultForm: ConnectionForm = {
-  protocol: 'http',
-  host: '',
-  port: '8080',
+  protocol: "http",
+  host: "",
+  port: "8080",
 };
 
 export default function App() {
-  const [phase, setPhase] = useState<AppPhase>('booting');
+  const [phase, setPhase] = useState<AppPhase>("booting");
   const [form, setForm] = useState<ConnectionForm>(defaultForm);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState('Checking for a saved Mediapire instance...');
-  const [activeConnection, setActiveConnection] = useState<StoredConnection | null>(null);
-  const [mediaDirectory, setMediaDirectory] = useState<StoredMediaDirectory | null>(null);
+  const [setupErrorMessage, setSetupErrorMessage] = useState<string | null>(
+    null,
+  );
+  const [libraryErrorMessage, setLibraryErrorMessage] = useState<string | null>(
+    null,
+  );
+  const [statusMessage, setStatusMessage] = useState(
+    "Checking for a saved Mediapire instance...",
+  );
+  const [activeConnection, setActiveConnection] =
+    useState<StoredConnection | null>(null);
+  const [mediaDirectory, setMediaDirectory] =
+    useState<StoredMediaDirectory | null>(null);
+  const [availableMediaTypes, setAvailableMediaTypes] = useState<string[]>([]);
+  const [libraryItems, setLibraryItems] = useState<MediaItemWithNodeId[]>([]);
+  const [selectedMediaType, setSelectedMediaType] = useState<string | null>(
+    null,
+  );
   const [setupCompletedAt, setSetupCompletedAt] = useState<string | null>(null);
 
   useEffect(() => {
@@ -67,20 +104,25 @@ export default function App() {
   }, []);
 
   async function initializeApp() {
-    setPhase('booting');
-    setErrorMessage(null);
-    setStatusMessage('Checking for a saved Mediapire instance...');
+    setPhase("booting");
+    setSetupErrorMessage(null);
+    setLibraryErrorMessage(null);
+    setStatusMessage("Checking for a saved Mediapire instance...");
 
     try {
       const appCache = await readAppCache();
       const storedConnection = appCache.connection;
 
+      setActiveConnection(storedConnection);
       setMediaDirectory(appCache.mediaDirectory);
+      setSelectedMediaType(appCache.selectedMediaType);
       setSetupCompletedAt(appCache.setupCompletedAt);
+      setLibraryItems([]);
+      setAvailableMediaTypes([]);
 
       if (!storedConnection) {
-        setPhase('setupConnection');
-        setStatusMessage('No saved instance yet.');
+        setPhase("setupConnection");
+        setStatusMessage("No saved instance yet.");
         return;
       }
 
@@ -91,14 +133,22 @@ export default function App() {
       });
 
       await connectToInstance(storedConnection, {
-        nextPhaseOnSuccess:
-          appCache.mediaDirectory && appCache.setupCompletedAt ? 'ready' : 'setupMediaDirectory',
-        source: 'cache',
+        onSuccess: async (connection) => {
+          if (appCache.mediaDirectory && appCache.setupCompletedAt) {
+            await resolveLibraryEntry(connection, appCache.selectedMediaType);
+            return;
+          }
+
+          setPhase("setupMediaDirectory");
+        },
+        source: "cache",
         persistOnSuccess: false,
       });
     } catch (error) {
-      setErrorMessage(getErrorMessage(error, 'We could not read the saved app state.'));
-      setPhase('setupConnection');
+      setSetupErrorMessage(
+        getErrorMessage(error, "We could not read the saved app state."),
+      );
+      setPhase("setupConnection");
     }
   }
 
@@ -106,38 +156,44 @@ export default function App() {
     const validationError = validateForm(form);
 
     if (validationError) {
-      setErrorMessage(validationError);
-      setPhase('setupConnection');
+      setSetupErrorMessage(validationError);
+      setPhase("setupConnection");
       return;
     }
 
     const connection = toStoredConnection(form);
     await connectToInstance(connection, {
-      nextPhaseOnSuccess: 'setupMediaDirectory',
-      source: 'manual',
+      onSuccess: async () => {
+        setPhase("setupMediaDirectory");
+      },
+      source: "manual",
       persistOnSuccess: true,
     });
   }
 
-  async function connectToInstance(connection: StoredConnection, options: ConnectOptions) {
-    setPhase('connecting');
-    setErrorMessage(null);
+  async function connectToInstance(
+    connection: StoredConnection,
+    options: ConnectOptions,
+  ) {
+    setPhase("connecting");
+    setSetupErrorMessage(null);
+    setLibraryErrorMessage(null);
     setStatusMessage(
-      options.source === 'cache'
+      options.source === "cache"
         ? `Trying saved instance at ${connection.baseUrl}...`
-        : `Connecting to ${connection.baseUrl}...`
+        : `Connecting to ${connection.baseUrl}...`,
     );
 
     const result = await probeMediapireInstance(connection);
 
     if (!result.ok) {
-      setPhase('setupConnection');
-      setErrorMessage(
-        options.source === 'cache'
+      setPhase("setupConnection");
+      setSetupErrorMessage(
+        options.source === "cache"
           ? `Saved instance could not be reached. ${result.message}`
-          : `Could not connect. ${result.message}`
+          : `Could not connect. ${result.message}`,
       );
-      setStatusMessage('Connection failed.');
+      setStatusMessage("Connection failed.");
       return;
     }
 
@@ -147,24 +203,30 @@ export default function App() {
 
     setActiveConnection(connection);
     setStatusMessage(
-      result.status ? `Connected successfully with HTTP ${result.status}.` : result.message
+      result.status
+        ? `Connected successfully with HTTP ${result.status}.`
+        : result.message,
     );
-    setPhase(options.nextPhaseOnSuccess);
+    await options.onSuccess(connection);
   }
 
   async function clearSavedInstance() {
     await deleteStoredConnection();
     setActiveConnection(null);
     setMediaDirectory(null);
+    setAvailableMediaTypes([]);
+    setLibraryItems([]);
+    setSelectedMediaType(null);
     setSetupCompletedAt(null);
-    setErrorMessage(null);
-    setStatusMessage('Saved instance removed.');
+    setSetupErrorMessage(null);
+    setLibraryErrorMessage(null);
+    setStatusMessage("Saved instance removed.");
     setForm(defaultForm);
-    setPhase('setupConnection');
+    setPhase("setupConnection");
   }
 
   async function chooseMediaDirectory() {
-    setErrorMessage(null);
+    setSetupErrorMessage(null);
 
     try {
       const initialUri = mediaDirectory?.uri;
@@ -185,14 +247,16 @@ export default function App() {
       await writeStoredMediaDirectory(nextDirectory);
       setMediaDirectory(nextDirectory);
     } catch (error) {
-      setErrorMessage(getErrorMessage(error, 'We could not open the directory picker.'));
+      setSetupErrorMessage(
+        getErrorMessage(error, "We could not open the directory picker."),
+      );
     }
   }
 
   async function finishSetup() {
     if (!mediaDirectory) {
-      setErrorMessage('Choose a media folder before continuing.');
-      setPhase('setupMediaDirectory');
+      setSetupErrorMessage("Choose a media folder before continuing.");
+      setPhase("setupMediaDirectory");
       return;
     }
 
@@ -200,25 +264,154 @@ export default function App() {
 
     await markSetupCompleted(completedAt);
     setSetupCompletedAt(completedAt);
-    setErrorMessage(null);
-    setPhase('ready');
+    setSetupErrorMessage(null);
+
+    if (!activeConnection) {
+      setSetupErrorMessage("The active Mediapire connection is missing.");
+      setPhase("setupConnection");
+      return;
+    }
+
+    await resolveLibraryEntry(activeConnection, selectedMediaType);
+  }
+
+  async function resolveLibraryEntry(
+    connection: StoredConnection,
+    storedSelectedMediaType: string | null,
+  ) {
+    setPhase("resolvingLibrary");
+    setLibraryErrorMessage(null);
+    setStatusMessage("Loading your available media libraries...");
+
+    try {
+      const settings = await getSettings(connection);
+      const mediaTypes = settings.fileTypes;
+
+      setAvailableMediaTypes(mediaTypes);
+
+      const validSelectedMediaType =
+        storedSelectedMediaType && mediaTypes.includes(storedSelectedMediaType)
+          ? storedSelectedMediaType
+          : null;
+
+      if (storedSelectedMediaType && !validSelectedMediaType) {
+        await writeStoredSelectedMediaType(null);
+        setSelectedMediaType(null);
+      }
+
+      if (validSelectedMediaType) {
+        await loadMediaLibrary(connection, validSelectedMediaType);
+        return;
+      }
+
+      if (mediaTypes.length === 1) {
+        await selectMediaType(connection, mediaTypes[0]);
+        return;
+      }
+
+      setLibraryItems([]);
+      setPhase("selectingMediaType");
+    } catch (error) {
+      setAvailableMediaTypes([]);
+      setLibraryItems([]);
+      setLibraryErrorMessage(
+        getErrorMessage(error, "We could not load Mediapire settings."),
+      );
+      setPhase("selectingMediaType");
+    }
+  }
+
+  async function selectMediaType(
+    connection: StoredConnection,
+    mediaType: string,
+  ) {
+    await writeStoredSelectedMediaType(mediaType);
+    setSelectedMediaType(mediaType);
+    await loadMediaLibrary(connection, mediaType);
+  }
+
+  async function loadMediaLibrary(
+    connection: StoredConnection,
+    mediaType: string,
+  ) {
+    setPhase("loadingMedia");
+    setLibraryErrorMessage(null);
+    setStatusMessage(`Loading ${mediaType} media...`);
+
+    try {
+      const sortBy = DEFAULT_SORTING_BY_TYPE[mediaType];
+      const response = await getMedia(connection, {
+        mediaType,
+        sortBy,
+      });
+
+      setSelectedMediaType(mediaType);
+      setLibraryItems(response.results);
+      setPhase("mediaLibrary");
+    } catch (error) {
+      setSelectedMediaType(mediaType);
+      setLibraryItems([]);
+      setLibraryErrorMessage(
+        getErrorMessage(error, "We could not load your media library."),
+      );
+      setPhase("mediaLibrary");
+    }
+  }
+
+  async function retryLibrary() {
+    if (!activeConnection) {
+      setSetupErrorMessage("The active Mediapire connection is missing.");
+      setPhase("setupConnection");
+      return;
+    }
+
+    await resolveLibraryEntry(activeConnection, selectedMediaType);
+  }
+
+  async function refreshLibrary() {
+    if (!activeConnection || !selectedMediaType) {
+      await retryLibrary();
+      return;
+    }
+
+    await loadMediaLibrary(activeConnection, selectedMediaType);
+  }
+
+  async function handleMediaTypeSelection(mediaType: string) {
+    if (!activeConnection) {
+      setSetupErrorMessage("The active Mediapire connection is missing.");
+      setPhase("setupConnection");
+      return;
+    }
+
+    await selectMediaType(activeConnection, mediaType);
+  }
+
+  function showMediaTypeSelection() {
+    setLibraryErrorMessage(null);
+    setPhase("selectingMediaType");
   }
 
   return (
     <PaperProvider theme={theme}>
       <SafeAreaView style={styles.container}>
         <Surface style={styles.hero} elevation={0}>
-          <Chip compact icon="server-network" style={styles.chip}>
-            Mediapire Setup
-          </Chip>
+          {SETUP_PHASES.includes(phase) && (
+            <Chip compact icon="server-network" style={styles.chip}>
+              Mediapire Setup
+            </Chip>
+          )}
 
           <Card style={styles.card} mode="elevated">
             <Card.Content style={styles.content}>
-              {phase === 'booting' || phase === 'connecting' ? (
+              {phase === "booting" ||
+              phase === "connecting" ||
+              phase === "resolvingLibrary" ||
+              phase === "loadingMedia" ? (
                 <View style={styles.loadingBlock}>
                   <ActivityIndicator animating size="large" />
                   <Text variant="headlineSmall" style={styles.title}>
-                    {phase === 'booting' ? 'Preparing your app' : 'Connecting to instance'}
+                    {getLoadingTitle(phase)}
                   </Text>
                   <Text variant="bodyLarge" style={styles.body}>
                     {statusMessage}
@@ -226,9 +419,9 @@ export default function App() {
                 </View>
               ) : null}
 
-              {phase === 'setupConnection' ? (
+              {phase === "setupConnection" ? (
                 <ConnectionSetupForm
-                  errorMessage={errorMessage}
+                  errorMessage={setupErrorMessage}
                   form={form}
                   onConnect={() => void connectFromForm()}
                   onFormChange={setForm}
@@ -236,18 +429,37 @@ export default function App() {
                 />
               ) : null}
 
-              {phase === 'setupMediaDirectory' && activeConnection ? (
+              {phase === "setupMediaDirectory" && activeConnection ? (
                 <MediaDirectorySetup
                   activeConnection={activeConnection}
-                  errorMessage={errorMessage}
+                  errorMessage={setupErrorMessage}
                   mediaDirectory={mediaDirectory}
                   onChooseDirectory={() => void chooseMediaDirectory()}
                   onFinishSetup={() => void finishSetup()}
                 />
               ) : null}
 
-              {phase === 'ready' ? (
-                <SetupLandingScreen />
+              {phase === "selectingMediaType" ? (
+                <MediaTypeSelectionScreen
+                  activeMediaType={selectedMediaType}
+                  errorMessage={libraryErrorMessage}
+                  mediaTypes={availableMediaTypes}
+                  onRetry={() => void retryLibrary()}
+                  onSelectMediaType={(mediaType) =>
+                    void handleMediaTypeSelection(mediaType)
+                  }
+                />
+              ) : null}
+
+              {phase === "mediaLibrary" && selectedMediaType ? (
+                <MediaLibraryScreen
+                  activeMediaType={selectedMediaType}
+                  errorMessage={libraryErrorMessage}
+                  mediaItems={libraryItems}
+                  mediaTypes={availableMediaTypes}
+                  onChangeMediaType={showMediaTypeSelection}
+                  onRefresh={() => void refreshLibrary()}
+                />
               ) : null}
             </Card.Content>
           </Card>
@@ -261,11 +473,11 @@ export default function App() {
 
 function validateForm(form: ConnectionForm): string | null {
   if (!isHostValid(form.host)) {
-    return 'Enter a valid IP address or hostname.';
+    return "Enter a valid IP address or hostname.";
   }
 
   if (!isPortValid(form.port)) {
-    return 'Enter a valid port between 1 and 65535.';
+    return "Enter a valid port between 1 and 65535.";
   }
 
   return null;
@@ -295,44 +507,59 @@ function getErrorMessage(error: unknown, fallback: string): string {
 }
 
 function getDirectoryName(uri: string): string {
-  const trimmedUri = uri.replace(/\/+$/, '');
-  const segments = trimmedUri.split('/');
-  return segments[segments.length - 1] || 'Selected folder';
+  const trimmedUri = uri.replace(/\/+$/, "");
+  const segments = trimmedUri.split("/");
+  return segments[segments.length - 1] || "Selected folder";
+}
+
+function getLoadingTitle(phase: AppPhase): string {
+  switch (phase) {
+    case "booting":
+      return "Preparing your app";
+    case "connecting":
+      return "Connecting to instance";
+    case "resolvingLibrary":
+      return "Finding your libraries";
+    case "loadingMedia":
+      return "Loading your media";
+    default:
+      return "Loading";
+  }
 }
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#f3ede3',
+    backgroundColor: "#f3ede3",
   },
   hero: {
     flex: 1,
-    justifyContent: 'center',
+    justifyContent: "center",
     padding: 24,
     gap: 16,
   },
   chip: {
-    alignSelf: 'flex-start',
-    backgroundColor: '#f4e7d7',
+    alignSelf: "flex-start",
+    backgroundColor: "#f4e7d7",
   },
   card: {
     borderRadius: 28,
-    backgroundColor: '#fffaf3',
-    maxHeight: '88%',
+    backgroundColor: "#fffaf3",
+    maxHeight: "88%",
   },
   content: {
     paddingVertical: 8,
   },
   title: {
-    color: '#2c1810',
-    fontWeight: '700',
+    color: "#2c1810",
+    fontWeight: "700",
   },
   body: {
-    color: '#5b4638',
+    color: "#5b4638",
     lineHeight: 24,
   },
   loadingBlock: {
-    alignItems: 'center',
+    alignItems: "center",
     gap: 16,
     paddingVertical: 36,
   },
